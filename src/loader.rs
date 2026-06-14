@@ -3,7 +3,6 @@ use arc_swap::ArcSwap;
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 use crate::upstream::LoadedConfig;
 
 /// Resolve the config file path in priority order:
@@ -120,6 +119,7 @@ mod tests {
 mod tests_reload {
     use super::*;
     use std::io::Write;
+    use std::time::Duration;
 
     #[tokio::test(flavor = "current_thread")]
     async fn reload_swaps_active_config() {
