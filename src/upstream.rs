@@ -9,7 +9,7 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
-    /// Validate, interpolate, then build one reqwest::Client per service rule.
+    /// Interpolate env-vars, validate, then build one reqwest::Client per service rule.
     pub fn build(config: Config) -> Result<Self, ConfigError> {
         let config = config.interpolate_all()?.validate()?;
         let mut clients = HashMap::with_capacity(config.services.len());
