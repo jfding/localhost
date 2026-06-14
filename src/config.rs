@@ -1,5 +1,43 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
+use thiserror::Error;
+
+static INTERP_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\$\$\{|\$\{([^}]+)\}").unwrap());
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("config field '{field}' references unset env var '{var}'")]
+    MissingEnv { field: String, var: String },
+    #[error("config field '{field}' is invalid: {reason}")]
+    Invalid { field: String, reason: String },
+    #[error("config parse error: {0}")]
+    Parse(#[from] toml::de::Error),
+}
+
+pub fn interpolate(raw: &str, field_path: &str) -> Result<String, ConfigError> {
+    let mut result = String::with_capacity(raw.len());
+    let mut last_end = 0;
+    for cap in INTERP_RE.captures_iter(raw) {
+        let m = cap.get(0).unwrap();
+        result.push_str(&raw[last_end..m.start()]);
+        if m.as_str() == "$${" {
+            result.push_str("${");
+        } else {
+            let var = cap.get(1).unwrap().as_str();
+            let value = std::env::var(var).map_err(|_| ConfigError::MissingEnv {
+                field: field_path.to_string(),
+                var: var.to_string(),
+            })?;
+            result.push_str(&value);
+        }
+        last_end = m.end();
+    }
+    result.push_str(&raw[last_end..]);
+    Ok(result)
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -42,8 +80,25 @@ fn default_true() -> bool { true }
 fn default_timeout_ms() -> u64 { 30_000 }
 
 impl Config {
-    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(s)
+    pub fn from_toml(s: &str) -> Result<Self, ConfigError> {
+        let cfg: Config = toml::from_str(s)?;
+        Ok(cfg)
+    }
+
+    pub fn interpolate_all(mut self) -> Result<Self, ConfigError> {
+        self.server.listen = interpolate(&self.server.listen, "server.listen")?;
+        for (name, rule) in self.services.iter_mut() {
+            let base = format!("services.{name}");
+            rule.target = interpolate(&rule.target, &format!("{base}.target"))?;
+            let mut new_headers = std::collections::HashMap::with_capacity(rule.inject_headers.len());
+            for (k, v) in rule.inject_headers.drain() {
+                let path = format!("{base}.inject_headers.{k}");
+                let v2 = interpolate(&v, &path)?;
+                new_headers.insert(k, v2);
+            }
+            rule.inject_headers = new_headers;
+        }
+        Ok(self)
     }
 }
 
@@ -87,5 +142,53 @@ mod tests {
         assert!(!r.insecure_skip_verify);
         assert!(r.inject_headers.is_empty());
         assert_eq!(r.timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn interpolates_var() {
+        // SAFETY: single-threaded test, no other threads reading this var
+        unsafe { std::env::set_var("TEST_INTERP_VAR", "hello") };
+        let out = interpolate("prefix-${TEST_INTERP_VAR}-suffix", "field.x").unwrap();
+        assert_eq!(out, "prefix-hello-suffix");
+    }
+
+    #[test]
+    fn fail_fast_on_missing_var() {
+        // SAFETY: single-threaded test, no other threads reading this var
+        unsafe { std::env::remove_var("DEFINITELY_UNSET_VAR_QQ") };
+        let err = interpolate("x-${DEFINITELY_UNSET_VAR_QQ}-y", "field.y").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("DEFINITELY_UNSET_VAR_QQ"));
+        assert!(msg.contains("field.y"));
+    }
+
+    #[test]
+    fn escapes_dollar_brace() {
+        let out = interpolate("price is $${100}", "field.z").unwrap();
+        assert_eq!(out, "price is ${100}");
+    }
+
+    #[test]
+    fn leaves_lone_dollar_alone() {
+        let out = interpolate("$cash $5", "field.w").unwrap();
+        assert_eq!(out, "$cash $5");
+    }
+
+    #[test]
+    fn interpolate_all_applies_to_target_and_headers() {
+        // SAFETY: single-threaded test, no other threads reading these vars
+        unsafe {
+            std::env::set_var("TEST_HOST", "internal.lan");
+            std::env::set_var("TEST_TOKEN", "abc123");
+        }
+        let raw = r#"
+            [services.foo]
+            target = "https://${TEST_HOST}:8443"
+            inject_headers = { Authorization = "Bearer ${TEST_TOKEN}" }
+        "#;
+        let cfg = Config::from_toml(raw).unwrap().interpolate_all().unwrap();
+        let r = cfg.services.get("foo").unwrap();
+        assert_eq!(r.target, "https://internal.lan:8443");
+        assert_eq!(r.inject_headers.get("Authorization").unwrap(), "Bearer abc123");
     }
 }
