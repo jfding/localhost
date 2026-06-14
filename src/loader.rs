@@ -1,5 +1,10 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
+use arc_swap::ArcSwap;
+use notify::{EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use crate::upstream::LoadedConfig;
 
 /// Resolve the config file path in priority order:
 /// 1. explicit CLI arg
@@ -22,6 +27,55 @@ pub fn resolve_config_path(cli_arg: Option<&Path>) -> Result<PathBuf> {
     Err(anyhow!(
         "no config found: pass --config, set LOCALHOST_CONFIG, or create ./localhost.toml"
     ))
+}
+
+pub type ConfigHandle = Arc<ArcSwap<LoadedConfig>>;
+
+pub fn load_from_path(path: &Path) -> Result<LoadedConfig> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
+    let cfg = crate::config::Config::from_toml(&raw)
+        .map_err(|e| anyhow!("parsing {}: {e}", path.display()))?;
+    LoadedConfig::build(cfg).map_err(|e| anyhow!("validating {}: {e}", path.display()))
+}
+
+/// Spawns a `notify` watcher on the parent dir; on any modify/create event
+/// targeting `path`, reload and swap. Returns the watcher (drop = stop watching).
+pub fn spawn_watcher(path: PathBuf, handle: ConfigHandle) -> Result<notify::RecommendedWatcher> {
+    let watched = path.canonicalize().unwrap_or(path.clone());
+    let parent = watched
+        .parent()
+        .ok_or_else(|| anyhow!("config path has no parent: {}", watched.display()))?
+        .to_path_buf();
+    let target = watched.clone();
+    let handle_inner = handle.clone();
+
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(event) = res else { return };
+        if !matches!(
+            event.kind,
+            EventKind::Modify(_) | EventKind::Create(_)
+        ) {
+            return;
+        }
+        if !event.paths.iter().any(|p| {
+            p.canonicalize().map(|c| c == target).unwrap_or(false)
+                || *p == target
+        }) {
+            return;
+        }
+        match load_from_path(&target) {
+            Ok(loaded) => {
+                handle_inner.store(Arc::new(loaded));
+                tracing::info!(path = %target.display(), "config reloaded");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "config reload failed; keeping previous");
+            }
+        }
+    })?;
+    watcher.watch(&parent, RecursiveMode::NonRecursive).context("watcher.watch")?;
+    Ok(watcher)
 }
 
 #[cfg(test)]
@@ -59,5 +113,80 @@ mod tests {
         let err = resolve_config_path(None).unwrap_err();
         std::env::set_current_dir(old).unwrap();
         assert!(format!("{err}").contains("no config found"));
+    }
+}
+
+#[cfg(test)]
+mod tests_reload {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_swaps_active_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.toml");
+        std::fs::write(
+            &path,
+            r#"
+                [services.a]
+                target = "http://a.lan"
+            "#,
+        )
+        .unwrap();
+
+        let initial = load_from_path(&path).unwrap();
+        let handle: ConfigHandle = Arc::new(ArcSwap::from(Arc::new(initial)));
+        let _watcher = spawn_watcher(path.clone(), handle.clone()).unwrap();
+        assert!(handle.load().config.services.contains_key("a"));
+
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            f,
+            r#"
+                [services.b]
+                target = "http://b.lan"
+            "#
+        )
+        .unwrap();
+        drop(f);
+
+        // notify is filesystem-dependent; poll for up to 2s
+        let mut got = false;
+        for _ in 0..40 {
+            if handle.load().config.services.contains_key("b") {
+                got = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(got, "config did not reload within 2s");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bad_reload_preserves_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cfg.toml");
+        std::fs::write(
+            &path,
+            r#"
+                [services.a]
+                target = "http://a.lan"
+            "#,
+        )
+        .unwrap();
+
+        let initial = load_from_path(&path).unwrap();
+        let handle: ConfigHandle = Arc::new(ArcSwap::from(Arc::new(initial)));
+        let _watcher = spawn_watcher(path.clone(), handle.clone()).unwrap();
+
+        std::fs::write(&path, "this is = not toml = at all").unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // 'a' should still be present
+        assert!(handle.load().config.services.contains_key("a"));
     }
 }
