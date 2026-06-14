@@ -85,6 +85,32 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn validate(self) -> Result<Self, ConfigError> {
+        static NAME_RE: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9-]*$").unwrap());
+        for (name, rule) in &self.services {
+            if !NAME_RE.is_match(name) {
+                return Err(ConfigError::Invalid {
+                    field: format!("services.{name}"),
+                    reason: "service name must match ^[a-zA-Z0-9][a-zA-Z0-9-]*$".into(),
+                });
+            }
+            if rule.target.trim().is_empty() {
+                return Err(ConfigError::Invalid {
+                    field: format!("services.{name}.target"),
+                    reason: "target is empty".into(),
+                });
+            }
+            if reqwest::Url::parse(&rule.target).is_err() {
+                return Err(ConfigError::Invalid {
+                    field: format!("services.{name}.target"),
+                    reason: format!("not a valid URL: {}", rule.target),
+                });
+            }
+        }
+        Ok(self)
+    }
+
     pub fn interpolate_all(mut self) -> Result<Self, ConfigError> {
         self.server.listen = interpolate(&self.server.listen, "server.listen")?;
         for (name, rule) in self.services.iter_mut() {
@@ -190,5 +216,46 @@ mod tests {
         let r = cfg.services.get("foo").unwrap();
         assert_eq!(r.target, "https://internal.lan:8443");
         assert_eq!(r.inject_headers.get("Authorization").unwrap(), "Bearer abc123");
+    }
+
+    #[test]
+    fn rejects_underscore_prefix() {
+        let raw = r#"
+            [services._admin]
+            target = "http://x"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("_admin"));
+    }
+
+    #[test]
+    fn rejects_slash_in_name() {
+        let raw = r#"
+            [services."foo/bar"]
+            target = "http://x"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("foo/bar"));
+    }
+
+    #[test]
+    fn rejects_empty_target() {
+        let raw = r#"
+            [services.foo]
+            target = ""
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("target"));
+    }
+
+    #[test]
+    fn accepts_valid_names() {
+        let raw = r#"
+            [services.order-svc]
+            target = "http://x"
+            [services.svc2]
+            target = "http://y"
+        "#;
+        Config::from_toml(raw).unwrap().validate().unwrap();
     }
 }
