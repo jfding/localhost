@@ -1,0 +1,12 @@
+[server]
+listen = "127.0.0.1:8888"
+
+[services.order-svc]
+target = "https://order.prod.lan:8443"
+strip_prefix = true
+insecure_skip_verify = false
+inject_headers = { Authorization = "Bearer ${ORDER_TOKEN}" }
+timeout_ms = 30000
+
+[services.inventory]
+target = "http://inventory.stg.lan:8080"
