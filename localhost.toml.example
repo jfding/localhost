@@ -1,12 +1,27 @@
+# localhost — nginx-style reverse proxy keyed by Host header.
+#
+# Each service has a virtual hostname. Requests are dispatched by matching
+# the inbound Host header against `host` (case-insensitive, port stripped).
+# Paths are forwarded verbatim; no prefix stripping.
+#
+# On macOS and modern Linux/Chrome/Firefox, *.localhost resolves to 127.0.0.1
+# automatically (RFC 6761) — no /etc/hosts edits needed. Otherwise add lines
+# like:   127.0.0.1   order.localhost inventory.localhost
+
 [server]
 listen = "127.0.0.1:8888"
 
 [services.order-svc]
+host = "order.localhost"
 target = "https://order.prod.lan:8443"
-strip_prefix = true
 insecure_skip_verify = false
 inject_headers = { Authorization = "Bearer ${ORDER_TOKEN}" }
 timeout_ms = 30000
 
 [services.inventory]
+host = "inventory.localhost"
 target = "http://inventory.stg.lan:8080"
+
+[services.baidu]
+host = "baidu.localhost"
+target = "http://www.baidu.com"

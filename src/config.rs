@@ -13,6 +13,8 @@ pub enum ConfigError {
     MissingEnv { field: String, var: String },
     #[error("config field '{field}' is invalid: {reason}")]
     Invalid { field: String, reason: String },
+    #[error("duplicate host '{host}' on services '{first}' and '{second}'")]
+    DuplicateHost { host: String, first: String, second: String },
     #[error("config parse error: {0}")]
     Parse(#[from] toml::de::Error),
 }
@@ -65,9 +67,8 @@ fn default_listen() -> String {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServiceRule {
+    pub host: String,
     pub target: String,
-    #[serde(default = "default_true")]
-    pub strip_prefix: bool,
     #[serde(default)]
     pub insecure_skip_verify: bool,
     #[serde(default)]
@@ -76,7 +77,6 @@ pub struct ServiceRule {
     pub timeout_ms: u64,
 }
 
-fn default_true() -> bool { true }
 fn default_timeout_ms() -> u64 { 30_000 }
 
 impl Config {
@@ -88,11 +88,28 @@ impl Config {
     pub fn validate(self) -> Result<Self, ConfigError> {
         static NAME_RE: Lazy<Regex> =
             Lazy::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9-]*$").unwrap());
+        static HOST_RE: Lazy<Regex> =
+            Lazy::new(|| Regex::new(r"^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$").unwrap());
         for (name, rule) in &self.services {
             if !NAME_RE.is_match(name) {
                 return Err(ConfigError::Invalid {
                     field: format!("services.{name}"),
                     reason: "service name must match ^[a-zA-Z0-9][a-zA-Z0-9-]*$".into(),
+                });
+            }
+            if rule.host.trim().is_empty() {
+                return Err(ConfigError::Invalid {
+                    field: format!("services.{name}.host"),
+                    reason: "host is empty".into(),
+                });
+            }
+            if !HOST_RE.is_match(&rule.host) {
+                return Err(ConfigError::Invalid {
+                    field: format!("services.{name}.host"),
+                    reason: format!(
+                        "host must be a bare hostname (no scheme, port, or path): {}",
+                        rule.host
+                    ),
                 });
             }
             if rule.target.trim().is_empty() {
@@ -115,6 +132,7 @@ impl Config {
         self.server.listen = interpolate(&self.server.listen, "server.listen")?;
         for (name, rule) in self.services.iter_mut() {
             let base = format!("services.{name}");
+            rule.host = interpolate(&rule.host, &format!("{base}.host"))?;
             rule.target = interpolate(&rule.target, &format!("{base}.target"))?;
             let mut new_headers = std::collections::HashMap::with_capacity(rule.inject_headers.len());
             for (k, v) in rule.inject_headers.drain() {
@@ -139,8 +157,8 @@ mod tests {
             listen = "127.0.0.1:9000"
 
             [services.order-svc]
+            host = "order.localhost"
             target = "https://order.prod.lan:8443"
-            strip_prefix = false
             insecure_skip_verify = true
             inject_headers = { Authorization = "Bearer token" }
             timeout_ms = 5000
@@ -148,8 +166,8 @@ mod tests {
         let cfg = Config::from_toml(raw).unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:9000");
         let r = cfg.services.get("order-svc").unwrap();
+        assert_eq!(r.host, "order.localhost");
         assert_eq!(r.target, "https://order.prod.lan:8443");
-        assert!(!r.strip_prefix);
         assert!(r.insecure_skip_verify);
         assert_eq!(r.inject_headers.get("Authorization").unwrap(), "Bearer token");
         assert_eq!(r.timeout_ms, 5000);
@@ -159,12 +177,12 @@ mod tests {
     fn applies_defaults() {
         let raw = r#"
             [services.foo]
+            host = "foo.localhost"
             target = "http://foo.lan"
         "#;
         let cfg = Config::from_toml(raw).unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:8888");
         let r = cfg.services.get("foo").unwrap();
-        assert!(r.strip_prefix);
         assert!(!r.insecure_skip_verify);
         assert!(r.inject_headers.is_empty());
         assert_eq!(r.timeout_ms, 30_000);
@@ -209,6 +227,7 @@ mod tests {
         }
         let raw = r#"
             [services.foo]
+            host = "foo.localhost"
             target = "https://${TEST_HOST}:8443"
             inject_headers = { Authorization = "Bearer ${TEST_TOKEN}" }
         "#;
@@ -222,6 +241,7 @@ mod tests {
     fn rejects_underscore_prefix() {
         let raw = r#"
             [services._admin]
+            host = "admin.localhost"
             target = "http://x"
         "#;
         let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
@@ -232,6 +252,7 @@ mod tests {
     fn rejects_slash_in_name() {
         let raw = r#"
             [services."foo/bar"]
+            host = "foo.localhost"
             target = "http://x"
         "#;
         let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
@@ -242,6 +263,7 @@ mod tests {
     fn rejects_empty_target() {
         let raw = r#"
             [services.foo]
+            host = "foo.localhost"
             target = ""
         "#;
         let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
@@ -249,11 +271,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_host_with_port() {
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost:8888"
+            target = "http://x"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("host"));
+    }
+
+    #[test]
+    fn rejects_host_with_scheme() {
+        let raw = r#"
+            [services.foo]
+            host = "http://foo.localhost"
+            target = "http://x"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("host"));
+    }
+
+    #[test]
     fn accepts_valid_names() {
         let raw = r#"
             [services.order-svc]
+            host = "order.localhost"
             target = "http://x"
             [services.svc2]
+            host = "svc2.localhost"
             target = "http://y"
         "#;
         Config::from_toml(raw).unwrap().validate().unwrap();

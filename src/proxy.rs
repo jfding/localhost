@@ -78,34 +78,7 @@ async fn handle_inner(
     // 2. Snapshot the active config for the duration of this request.
     let loaded = config.load_full();
 
-    // 3. Parse the path into <service>/<rest>.
-    let path = req.uri().path().to_string();
-    let (service_name, remainder) = match split_service(&path) {
-        Some(p) => p,
-        None => return Err((None, ProxyError::NoRoute(path))),
-    };
-
-    let rule = match loaded.config.services.get(&service_name) {
-        Some(r) => r.clone(),
-        None => return Err((Some(service_name.clone()), ProxyError::NoRoute(service_name))),
-    };
-    let client = loaded
-        .clients
-        .get(&service_name)
-        .cloned()
-        .expect("client cache must be in sync with config");
-
-    // 4. Build upstream URL.
-    let forward_path = if rule.strip_prefix { &remainder } else { &path };
-    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-    let upstream_url = format!(
-        "{}{}{}",
-        rule.target.trim_end_matches('/'),
-        forward_path,
-        query
-    );
-
-    // 5. Build outgoing request: method, headers, streamed body.
+    // 3. Read the Host header and find a service rule for it.
     let original_host = req
         .headers()
         .get(http::header::HOST)
@@ -113,6 +86,28 @@ async fn handle_inner(
         .unwrap_or(&loaded.config.server.listen)
         .to_string();
 
+    let service_name = match loaded.service_for_host(&original_host) {
+        Some(name) => name.to_string(),
+        None => return Err((None, ProxyError::NoRoute(original_host.clone()))),
+    };
+    let rule = loaded
+        .config
+        .services
+        .get(&service_name)
+        .cloned()
+        .expect("service name from host index must exist in config");
+    let client = loaded
+        .clients
+        .get(&service_name)
+        .cloned()
+        .expect("client cache must be in sync with config");
+
+    // 4. Build upstream URL: forward path + query verbatim.
+    let path = req.uri().path();
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let upstream_url = format!("{}{}{}", rule.target.trim_end_matches('/'), path, query);
+
+    // 5. Build outgoing request: method, headers, streamed body.
     let (parts, body) = req.into_parts();
     let mut headers = parts.headers;
     crate::headers::strip_hop_by_hop(&mut headers);
@@ -151,14 +146,12 @@ async fn handle_inner(
     let mut resp_headers = upstream_resp.headers().clone();
     crate::headers::strip_hop_by_hop(&mut resp_headers);
 
-    // Rewrite Location on 3xx so redirects don't leak the upstream hostname.
+    // Rewrite Location on 3xx so absolute upstream URLs come back through the proxy host.
     if status.is_redirection() {
         if let Some(loc) = resp_headers.get(http::header::LOCATION).cloned() {
             if let Some(new_loc) = crate::headers::rewrite_location(
                 &loc,
                 &rule.target,
-                rule.strip_prefix,
-                &service_name,
                 &original_host,
                 "http",
             ) {
@@ -182,44 +175,4 @@ async fn handle_inner(
     }
 
     Ok((Some(service_name), response))
-}
-
-/// Split `/foo/bar/baz` → ("foo", "/bar/baz"). Returns None for `/` or empty.
-fn split_service(path: &str) -> Option<(String, String)> {
-    let trimmed = path.strip_prefix('/')?;
-    if trimmed.is_empty() { return None; }
-    match trimmed.find('/') {
-        Some(i) => {
-            let (name, rest) = trimmed.split_at(i);
-            if name.is_empty() { None } else { Some((name.to_string(), rest.to_string())) }
-        }
-        None => Some((trimmed.to_string(), "/".to_string())),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn split_simple() {
-        assert_eq!(
-            split_service("/order-svc/customers/42"),
-            Some(("order-svc".into(), "/customers/42".into()))
-        );
-    }
-
-    #[test]
-    fn split_root() {
-        assert_eq!(split_service("/"), None);
-        assert_eq!(split_service(""), None);
-    }
-
-    #[test]
-    fn split_service_only() {
-        assert_eq!(
-            split_service("/order-svc"),
-            Some(("order-svc".into(), "/".into()))
-        );
-    }
 }

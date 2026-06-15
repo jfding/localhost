@@ -59,60 +59,40 @@ pub fn apply_inject(headers: &mut HeaderMap, injects: &HashMap<String, String>) 
     }
 }
 
-/// Rewrite a `Location` header so browser-visible redirects point back through
-/// the proxy instead of leaking the upstream hostname.
+/// Rewrite a `Location` header so browser-visible redirects don't leak the
+/// upstream hostname.
 ///
 /// Rules:
-/// - Absolute URL matching the upstream origin (`<scheme>://<host>:<port>`):
-///   replace with `<public_scheme>://<public_host>[/<service>]<path>`.
-/// - Absolute URL pointing at a different host: leave alone (might be an
-///   intentional external redirect — login SSO, etc.).
-/// - Path-only Location (`/foo`): if `strip_prefix` is true the backend
-///   assumes its own root, but in the browser the request URL is
-///   `<public>/<service>/...` so a browser-side resolution of `/foo` would
-///   land at `<public>/foo` and bypass the rule. Prepend `/<service>`.
-/// - Relative path (does not start with `/`): browser resolves against the
-///   request URL, which is already proxy-scoped. Leave alone.
+/// - Absolute URL matching the upstream origin: replace scheme+host+port with
+///   `<public_scheme>://<public_host>`, preserving path/query/fragment.
+/// - Absolute URL pointing at a different host (e.g. SSO IdP): leave alone.
+/// - Anything else (path-only, relative): leave alone — the browser resolves
+///   it against the current request URL, which is already proxy-scoped.
 pub fn rewrite_location(
     location: &HeaderValue,
     rule_target: &str,
-    rule_strip_prefix: bool,
-    service_name: &str,
     public_host: &str,
     public_scheme: &str,
 ) -> Option<HeaderValue> {
     let loc_str = location.to_str().ok()?;
-
-    if let Ok(loc_url) = reqwest::Url::parse(loc_str) {
-        let target_url = reqwest::Url::parse(rule_target).ok()?;
-        let same_origin = loc_url.scheme() == target_url.scheme()
-            && loc_url.host() == target_url.host()
-            && loc_url.port_or_known_default() == target_url.port_or_known_default();
-        if !same_origin {
-            return None;
-        }
-        let mut suffix = loc_url.path().to_string();
-        if let Some(q) = loc_url.query() {
-            suffix.push('?');
-            suffix.push_str(q);
-        }
-        if let Some(f) = loc_url.fragment() {
-            suffix.push('#');
-            suffix.push_str(f);
-        }
-        let new_path = if rule_strip_prefix {
-            format!("/{service_name}{suffix}")
-        } else {
-            suffix
-        };
-        return HeaderValue::from_str(&format!("{public_scheme}://{public_host}{new_path}")).ok();
+    let loc_url = reqwest::Url::parse(loc_str).ok()?;
+    let target_url = reqwest::Url::parse(rule_target).ok()?;
+    let same_origin = loc_url.scheme() == target_url.scheme()
+        && loc_url.host() == target_url.host()
+        && loc_url.port_or_known_default() == target_url.port_or_known_default();
+    if !same_origin {
+        return None;
     }
-
-    if loc_str.starts_with('/') && rule_strip_prefix {
-        return HeaderValue::from_str(&format!("/{service_name}{loc_str}")).ok();
+    let mut suffix = loc_url.path().to_string();
+    if let Some(q) = loc_url.query() {
+        suffix.push('?');
+        suffix.push_str(q);
     }
-
-    None
+    if let Some(f) = loc_url.fragment() {
+        suffix.push('#');
+        suffix.push_str(f);
+    }
+    HeaderValue::from_str(&format!("{public_scheme}://{public_host}{suffix}")).ok()
 }
 
 #[cfg(test)]
@@ -178,15 +158,13 @@ mod tests {
         let out = rewrite_location(
             &hv("https://order.prod.lan:8443/login?next=/dashboard"),
             "https://order.prod.lan:8443",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
         )
         .unwrap();
         assert_eq!(
             out.to_str().unwrap(),
-            "http://localhost:8888/order-svc/login?next=/dashboard"
+            "http://order.localhost:8888/login?next=/dashboard"
         );
     }
 
@@ -195,55 +173,35 @@ mod tests {
         let out = rewrite_location(
             &hv("https://order.prod.lan:8443/page#section"),
             "https://order.prod.lan:8443",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
         )
         .unwrap();
         assert_eq!(
             out.to_str().unwrap(),
-            "http://localhost:8888/order-svc/page#section"
+            "http://order.localhost:8888/page#section"
         );
     }
 
     #[test]
-    fn rewrite_no_strip_prefix_keeps_path() {
-        let out = rewrite_location(
-            &hv("https://api.lan/v1/x"),
-            "https://api.lan",
-            false,
-            "api",
-            "localhost:8888",
-            "http",
-        )
-        .unwrap();
-        assert_eq!(out.to_str().unwrap(), "http://localhost:8888/v1/x");
-    }
-
-    #[test]
-    fn rewrite_path_only_location_adds_service_prefix() {
+    fn rewrite_path_only_location_left_alone() {
+        // Browser resolves `/dashboard` against the current request URL, which
+        // already lives on the proxy host — no rewrite needed.
         let out = rewrite_location(
             &hv("/dashboard"),
             "https://order.prod.lan:8443",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
-        )
-        .unwrap();
-        assert_eq!(out.to_str().unwrap(), "/order-svc/dashboard");
+        );
+        assert!(out.is_none());
     }
 
     #[test]
     fn rewrite_relative_location_left_alone() {
-        // Browser resolves "dashboard" against /order-svc/login → /order-svc/dashboard
         let out = rewrite_location(
             &hv("dashboard"),
             "https://order.prod.lan:8443",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
         );
         assert!(out.is_none());
@@ -255,9 +213,7 @@ mod tests {
         let out = rewrite_location(
             &hv("https://accounts.google.com/oauth/authorize?..."),
             "https://order.prod.lan:8443",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
         );
         assert!(out.is_none());
@@ -269,12 +225,10 @@ mod tests {
         let out = rewrite_location(
             &hv("https://order.prod.lan:443/login"),
             "https://order.prod.lan",
-            true,
-            "order-svc",
-            "localhost:8888",
+            "order.localhost:8888",
             "http",
         )
         .unwrap();
-        assert_eq!(out.to_str().unwrap(), "http://localhost:8888/order-svc/login");
+        assert_eq!(out.to_str().unwrap(), "http://order.localhost:8888/login");
     }
 }

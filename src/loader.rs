@@ -129,6 +129,7 @@ mod tests_reload {
             &path,
             r#"
                 [services.a]
+                host = "a.localhost"
                 target = "http://a.lan"
             "#,
         )
@@ -148,6 +149,7 @@ mod tests_reload {
             f,
             r#"
                 [services.b]
+                host = "b.localhost"
                 target = "http://b.lan"
             "#
         )
@@ -174,6 +176,7 @@ mod tests_reload {
             &path,
             r#"
                 [services.a]
+                host = "a.localhost"
                 target = "http://a.lan"
             "#,
         )

@@ -7,7 +7,7 @@ pub type ProxyBody = Full<Bytes>;
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
-    #[error("no rule for service '{0}'")]
+    #[error("no rule for host '{0}'")]
     NoRoute(String),
     #[error("upstream timed out after {timeout_ms}ms ({target})")]
     Timeout { target: String, timeout_ms: u64 },

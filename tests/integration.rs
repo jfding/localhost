@@ -92,8 +92,24 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// Send a GET to `proxy_addr` with an explicit Host header so dispatch works
+/// even though we're connecting by IP.
+async fn get_with_host(
+    client: &reqwest::Client,
+    proxy_addr: SocketAddr,
+    host: &str,
+    path: &str,
+) -> reqwest::Response {
+    client
+        .get(format!("http://{proxy_addr}{path}"))
+        .header("host", host)
+        .send()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn happy_path_strips_prefix_and_injects_header() {
+async fn happy_path_forwards_path_and_injects_header() {
     let backend = spawn_mock_backend().await;
     let port = free_port();
     let toml = format!(
@@ -102,6 +118,7 @@ async fn happy_path_strips_prefix_and_injects_header() {
             listen = "127.0.0.1:{port}"
 
             [services.order-svc]
+            host = "order.localhost"
             target = "http://{backend}"
             inject_headers = {{ Authorization = "Bearer injected" }}
         "#
@@ -110,16 +127,35 @@ async fn happy_path_strips_prefix_and_injects_header() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let client = reqwest::Client::new();
-    let resp = client
-        .get(format!("http://{proxy_addr}/order-svc/customers/42"))
-        .send()
-        .await
-        .unwrap();
+    let resp = get_with_host(&client, proxy_addr, "order.localhost", "/customers/42").await;
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
+    // Path is forwarded verbatim — no prefix stripping.
     assert!(body.contains("/customers/42"), "got: {body}");
     assert!(body.contains("auth=Bearer injected"), "got: {body}");
     assert!(body.contains("xff=127.0.0.1"), "got: {body}");
+}
+
+#[tokio::test]
+async fn host_lookup_ignores_port_and_case() {
+    let backend = spawn_mock_backend().await;
+    let port = free_port();
+    let toml = format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:{port}"
+
+            [services.svc]
+            host = "svc.localhost"
+            target = "http://{backend}"
+        "#
+    );
+    let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = reqwest::Client::new();
+    let r = get_with_host(&client, proxy_addr, "SVC.LOCALHOST:8888", "/ping").await;
+    assert_eq!(r.status(), 200);
 }
 
 #[tokio::test]
@@ -131,15 +167,17 @@ async fn no_rule_returns_404_with_error_header() {
             listen = "127.0.0.1:{port}"
 
             [services.only-this]
+            host = "only.localhost"
             target = "http://127.0.0.1:1"
         "#
     );
     let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let resp = reqwest::get(format!("http://{proxy_addr}/missing/x")).await.unwrap();
+    let client = reqwest::Client::new();
+    let resp = get_with_host(&client, proxy_addr, "missing.localhost", "/x").await;
     assert_eq!(resp.status(), 404);
     let hdr = resp.headers().get("x-localhost-error").unwrap();
-    assert!(hdr.to_str().unwrap().contains("missing"));
+    assert!(hdr.to_str().unwrap().contains("missing.localhost"));
 }
 
 #[tokio::test]
@@ -152,13 +190,15 @@ async fn backend_down_returns_502() {
             listen = "127.0.0.1:{port}"
 
             [services.dead]
+            host = "dead.localhost"
             target = "http://127.0.0.1:{bad_port}"
             timeout_ms = 2000
         "#
     );
     let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let resp = reqwest::get(format!("http://{proxy_addr}/dead/x")).await.unwrap();
+    let client = reqwest::Client::new();
+    let resp = get_with_host(&client, proxy_addr, "dead.localhost", "/x").await;
     assert_eq!(resp.status(), 502);
     assert!(resp.headers().contains_key("x-localhost-error"));
 }
@@ -173,13 +213,15 @@ async fn upgrade_request_returns_501() {
             listen = "127.0.0.1:{port}"
 
             [services.ws]
+            host = "ws.localhost"
             target = "http://{backend}"
         "#
     );
     let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let resp = reqwest::Client::new()
-        .get(format!("http://{proxy_addr}/ws/x"))
+        .get(format!("http://{proxy_addr}/x"))
+        .header("host", "ws.localhost")
         .header("upgrade", "websocket")
         .send()
         .await
@@ -202,6 +244,7 @@ async fn hot_reload_picks_up_new_rules() {
                 [server]
                 listen = "127.0.0.1:{port}"
                 [services.old]
+                host = "old.localhost"
                 target = "http://{backend}"
             "#
         ),
@@ -235,12 +278,14 @@ async fn hot_reload_picks_up_new_rules() {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
+    let client = reqwest::Client::new();
+
     // Old rule works
-    let r = reqwest::get(format!("http://{addr}/old/a")).await.unwrap();
+    let r = get_with_host(&client, addr, "old.localhost", "/a").await;
     assert_eq!(r.status(), 200);
 
     // New rule absent
-    let r = reqwest::get(format!("http://{addr}/new/a")).await.unwrap();
+    let r = get_with_host(&client, addr, "new.localhost", "/a").await;
     assert_eq!(r.status(), 404);
 
     // Rewrite config
@@ -251,6 +296,7 @@ async fn hot_reload_picks_up_new_rules() {
                 [server]
                 listen = "127.0.0.1:{port}"
                 [services.new]
+                host = "new.localhost"
                 target = "http://{backend}"
             "#
         ),
@@ -260,7 +306,7 @@ async fn hot_reload_picks_up_new_rules() {
     // Poll for reload
     let mut got = false;
     for _ in 0..40 {
-        let r = reqwest::get(format!("http://{addr}/new/a")).await.unwrap();
+        let r = get_with_host(&client, addr, "new.localhost", "/a").await;
         if r.status() == 200 {
             got = true;
             break;
@@ -310,6 +356,7 @@ async fn rewrites_location_header_on_3xx() {
             listen = "127.0.0.1:{port}"
 
             [services.shop]
+            host = "shop.localhost"
             target = "http://{backend}"
         "#
     );
@@ -322,16 +369,17 @@ async fn rewrites_location_header_on_3xx() {
         .build()
         .unwrap();
     let resp = client
-        .get(format!("http://{proxy_addr}/shop/login"))
+        .get(format!("http://{proxy_addr}/login"))
+        .header("host", "shop.localhost:8888")
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 302);
     let loc = resp.headers().get("location").unwrap().to_str().unwrap();
     // The upstream's Location pointed at `http://<backend>/dashboard?welcome=1`.
-    // The proxy must rewrite it to point at itself, prefixed with /shop.
+    // The proxy must rewrite the host portion to the inbound Host (so the browser stays on the proxy).
     assert!(
-        loc.starts_with(&format!("http://{proxy_addr}/shop/dashboard")),
+        loc.starts_with("http://shop.localhost:8888/dashboard"),
         "expected rewritten Location, got: {loc}"
     );
     assert!(loc.contains("welcome=1"), "query preserved, got: {loc}");
