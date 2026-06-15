@@ -18,15 +18,21 @@ impl LoadedConfig {
         let mut clients = HashMap::with_capacity(config.services.len());
         let mut hosts: HashMap<String, String> = HashMap::with_capacity(config.services.len());
         for (name, rule) in &config.services {
-            let client = reqwest::Client::builder()
+            let mut builder = reqwest::Client::builder()
                 .timeout(Duration::from_millis(rule.timeout_ms))
                 .danger_accept_invalid_certs(rule.insecure_skip_verify)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| ConfigError::Invalid {
-                    field: format!("services.{name}"),
-                    reason: format!("failed to build HTTP client: {e}"),
+                .redirect(reqwest::redirect::Policy::none());
+            if let Some(s5) = rule.socks5.as_deref() {
+                let proxy = reqwest::Proxy::all(s5).map_err(|e| ConfigError::Invalid {
+                    field: format!("services.{name}.socks5"),
+                    reason: format!("failed to configure SOCKS5 proxy: {e}"),
                 })?;
+                builder = builder.proxy(proxy);
+            }
+            let client = builder.build().map_err(|e| ConfigError::Invalid {
+                field: format!("services.{name}"),
+                reason: format!("failed to build HTTP client: {e}"),
+            })?;
             clients.insert(name.clone(), client);
 
             let host_key = rule.host.to_ascii_lowercase();
@@ -85,6 +91,19 @@ mod tests {
         let cfg = Config::from_toml(raw).unwrap();
         let err = LoadedConfig::build(cfg).unwrap_err();
         assert!(format!("{err}").contains("not a valid URL"));
+    }
+
+    #[test]
+    fn builds_client_with_socks5_proxy() {
+        let raw = r#"
+            [services.proxied]
+            host = "proxied.localhost"
+            target = "http://upstream.lan"
+            socks5 = "socks5h://127.0.0.1:1080"
+        "#;
+        let cfg = Config::from_toml(raw).unwrap();
+        let loaded = LoadedConfig::build(cfg).unwrap();
+        assert!(loaded.clients.contains_key("proxied"));
     }
 
     #[test]

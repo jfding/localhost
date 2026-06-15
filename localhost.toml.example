@@ -17,6 +17,11 @@ target = "https://order.prod.lan:8443"
 insecure_skip_verify = false
 inject_headers = { Authorization = "Bearer ${ORDER_TOKEN}" }
 timeout_ms = 30000
+# Set true if the upstream runs CSRF middleware (Django, Spring Security,
+# Rails, Laravel, ...) that compares Origin/Referer against the upstream host.
+# When true, outbound `Origin` and `Referer` headers are rewritten to look
+# like they came from the upstream origin so CSRF checks pass.
+rewrite_origin = false
 
 [services.inventory]
 host = "inventory.localhost"
@@ -25,3 +30,14 @@ target = "http://inventory.stg.lan:8080"
 [services.baidu]
 host = "baidu.localhost"
 target = "http://www.baidu.com"
+
+# Route a service's upstream traffic through a SOCKS5 proxy.
+# Accepted schemes:
+#   socks5://    — client resolves DNS, proxy forwards TCP
+#   socks5h://   — proxy resolves DNS (useful for hosts only reachable from the proxy)
+# Userinfo (user:pass@) is supported.
+[services.behind-proxy]
+host = "internal.localhost"
+target = "https://internal.corp.lan"
+socks5 = "socks5h://127.0.0.1:1080"
+# socks5 = "socks5://user:${SOCKS_PASS}@bastion.corp.lan:1080"

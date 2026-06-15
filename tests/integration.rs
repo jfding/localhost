@@ -316,6 +316,194 @@ async fn hot_reload_picks_up_new_rules() {
     assert!(got, "hot reload didn't apply new rule within 2s");
 }
 
+/// Backend that echoes the Origin and Referer it sees.
+async fn spawn_origin_echo_backend() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|req: Request<hyper::body::Incoming>| async move {
+                            let origin = req
+                                .headers()
+                                .get("origin")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let referer = req
+                                .headers()
+                                .get("referer")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = format!("origin={origin}|referer={referer}");
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn rewrite_origin_replaces_origin_and_referer() {
+    let backend = spawn_origin_echo_backend().await;
+    let port = free_port();
+    let toml = format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:{port}"
+
+            [services.csrf]
+            host = "csrf.localhost"
+            target = "http://{backend}"
+            rewrite_origin = true
+        "#
+    );
+    let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/checkout"))
+        .header("host", "csrf.localhost")
+        .header("origin", "http://csrf.localhost:8888")
+        .header("referer", "http://csrf.localhost:8888/cart?step=2")
+        .send()
+        .await
+        .unwrap();
+    let body = resp.text().await.unwrap();
+    let expected_origin = format!("origin=http://{backend}");
+    let expected_referer = format!("referer=http://{backend}/cart?step=2");
+    assert!(body.contains(&expected_origin), "got: {body}");
+    assert!(body.contains(&expected_referer), "got: {body}");
+}
+
+#[tokio::test]
+async fn rewrite_origin_off_forwards_verbatim() {
+    let backend = spawn_origin_echo_backend().await;
+    let port = free_port();
+    let toml = format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:{port}"
+
+            [services.csrf]
+            host = "csrf.localhost"
+            target = "http://{backend}"
+        "#
+    );
+    let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/checkout"))
+        .header("host", "csrf.localhost")
+        .header("origin", "http://csrf.localhost:8888")
+        .send()
+        .await
+        .unwrap();
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("origin=http://csrf.localhost:8888"), "got: {body}");
+}
+
+/// Mock backend that sets cookies (with Domain= and Secure attrs) and echoes
+/// any cookies it receives. Used to verify Set-Cookie rewriting + Cookie passthrough.
+async fn spawn_cookie_backend() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|req: Request<hyper::body::Incoming>| async move {
+                            let got_cookie = req
+                                .headers()
+                                .get("cookie")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let resp = Response::builder()
+                                .status(200)
+                                .header(
+                                    "set-cookie",
+                                    "sid=abc123; Domain=upstream.lan; Path=/; Secure; HttpOnly",
+                                )
+                                .header(
+                                    "set-cookie",
+                                    "pref=dark; Path=/; SameSite=Lax",
+                                )
+                                .body(Full::new(Bytes::from(format!("cookie={got_cookie}"))))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn rewrites_set_cookie_and_forwards_cookie() {
+    let backend = spawn_cookie_backend().await;
+    let port = free_port();
+    let toml = format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:{port}"
+
+            [services.shop]
+            host = "shop.localhost"
+            target = "http://{backend}"
+        "#
+    );
+    let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = reqwest::Client::new();
+
+    // First request: backend sends Set-Cookie with Domain= and Secure.
+    // Proxy must strip both so the browser would actually store these.
+    let resp = get_with_host(&client, proxy_addr, "shop.localhost", "/login").await;
+    assert_eq!(resp.status(), 200);
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(cookies.len(), 2, "got: {cookies:?}");
+    let joined = cookies.join("\n");
+    assert!(!joined.to_lowercase().contains("domain="), "Domain= not stripped: {joined}");
+    assert!(!joined.to_lowercase().contains("secure"), "Secure not stripped on http: {joined}");
+    assert!(joined.contains("sid=abc123"));
+    assert!(joined.contains("HttpOnly"));
+    assert!(joined.contains("Path=/"));
+    assert!(joined.contains("SameSite=Lax"));
+
+    // Second request: client-side Cookie header is forwarded verbatim to upstream.
+    let resp = client
+        .get(format!("http://{proxy_addr}/whoami"))
+        .header("host", "shop.localhost")
+        .header("cookie", "sid=abc123; pref=dark")
+        .send()
+        .await
+        .unwrap();
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("sid=abc123"), "got: {body}");
+    assert!(body.contains("pref=dark"), "got: {body}");
+}
+
 /// Mock backend that replies with a 302 to an absolute upstream URL.
 /// The Location header is exactly what we want the proxy to rewrite.
 async fn spawn_redirect_backend() -> SocketAddr {

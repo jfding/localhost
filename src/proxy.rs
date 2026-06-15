@@ -112,6 +112,9 @@ async fn handle_inner(
     let mut headers = parts.headers;
     crate::headers::strip_hop_by_hop(&mut headers);
     crate::headers::inject_x_forwarded(&mut headers, client_ip, &original_host);
+    if rule.rewrite_origin {
+        crate::headers::rewrite_origin_referer(&mut headers, &rule.target);
+    }
     crate::headers::apply_inject(&mut headers, &rule.inject_headers);
     headers.remove(http::header::HOST); // reqwest sets this from URL
     if let Ok(v) = HeaderValue::from_str(req_id) {
@@ -145,6 +148,22 @@ async fn handle_inner(
     let status = upstream_resp.status();
     let mut resp_headers = upstream_resp.headers().clone();
     crate::headers::strip_hop_by_hop(&mut resp_headers);
+
+    // Rewrite Set-Cookie so cookies actually stick on the proxy origin: drop
+    // `Domain=` (would mismatch the browser-visible host) and drop `Secure`
+    // when the proxy is plain http (browser refuses Secure on http).
+    let cookies: Vec<HeaderValue> = resp_headers
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if !cookies.is_empty() {
+        resp_headers.remove(http::header::SET_COOKIE);
+        for c in cookies {
+            let rewritten = crate::headers::rewrite_set_cookie(&c, "http").unwrap_or(c);
+            resp_headers.append(http::header::SET_COOKIE, rewritten);
+        }
+    }
 
     // Rewrite Location on 3xx so absolute upstream URLs come back through the proxy host.
     if status.is_redirection() {

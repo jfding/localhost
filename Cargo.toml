@@ -10,7 +10,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

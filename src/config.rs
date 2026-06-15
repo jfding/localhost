@@ -75,6 +75,17 @@ pub struct ServiceRule {
     pub inject_headers: HashMap<String, String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// Optional SOCKS5 proxy URL used to reach the upstream `target`.
+    /// Accepted schemes: `socks5://` (client resolves DNS) and `socks5h://`
+    /// (proxy resolves DNS). Userinfo (`user:pass@`) is honored if present.
+    #[serde(default)]
+    pub socks5: Option<String>,
+    /// Rewrite outbound `Origin` and `Referer` headers so they look like they
+    /// came from the upstream origin. Lets upstream CSRF middlewares pass
+    /// (Django, Spring Security, Rails, Laravel etc. compare Origin/Referer
+    /// against the request host, which is the upstream's hostname).
+    #[serde(default)]
+    pub rewrite_origin: bool,
 }
 
 fn default_timeout_ms() -> u64 { 30_000 }
@@ -124,6 +135,34 @@ impl Config {
                     reason: format!("not a valid URL: {}", rule.target),
                 });
             }
+            if let Some(s5) = rule.socks5.as_deref() {
+                let trimmed = s5.trim();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Invalid {
+                        field: format!("services.{name}.socks5"),
+                        reason: "socks5 is empty".into(),
+                    });
+                }
+                let url = reqwest::Url::parse(trimmed).map_err(|_| ConfigError::Invalid {
+                    field: format!("services.{name}.socks5"),
+                    reason: format!("not a valid URL: {trimmed}"),
+                })?;
+                match url.scheme() {
+                    "socks5" | "socks5h" => {}
+                    other => {
+                        return Err(ConfigError::Invalid {
+                            field: format!("services.{name}.socks5"),
+                            reason: format!("unsupported scheme '{other}': expected socks5:// or socks5h://"),
+                        });
+                    }
+                }
+                if url.host_str().is_none() {
+                    return Err(ConfigError::Invalid {
+                        field: format!("services.{name}.socks5"),
+                        reason: "socks5 URL has no host".into(),
+                    });
+                }
+            }
         }
         Ok(self)
     }
@@ -134,6 +173,9 @@ impl Config {
             let base = format!("services.{name}");
             rule.host = interpolate(&rule.host, &format!("{base}.host"))?;
             rule.target = interpolate(&rule.target, &format!("{base}.target"))?;
+            if let Some(s5) = rule.socks5.take() {
+                rule.socks5 = Some(interpolate(&s5, &format!("{base}.socks5"))?);
+            }
             let mut new_headers = std::collections::HashMap::with_capacity(rule.inject_headers.len());
             for (k, v) in rule.inject_headers.drain() {
                 let path = format!("{base}.inject_headers.{k}");
@@ -290,6 +332,71 @@ mod tests {
         "#;
         let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
         assert!(format!("{err}").contains("host"));
+    }
+
+    #[test]
+    fn parses_socks5_field() {
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost"
+            target = "http://foo.lan"
+            socks5 = "socks5://127.0.0.1:1080"
+        "#;
+        let cfg = Config::from_toml(raw).unwrap().validate().unwrap();
+        let r = cfg.services.get("foo").unwrap();
+        assert_eq!(r.socks5.as_deref(), Some("socks5://127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn accepts_socks5h_with_auth() {
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost"
+            target = "http://foo.lan"
+            socks5 = "socks5h://user:pass@proxy.lan:1080"
+        "#;
+        Config::from_toml(raw).unwrap().validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_socks5_with_bad_scheme() {
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost"
+            target = "http://foo.lan"
+            socks5 = "http://127.0.0.1:1080"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("socks5"), "got: {msg}");
+        assert!(msg.contains("scheme"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_socks5_without_host() {
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost"
+            target = "http://foo.lan"
+            socks5 = "socks5://"
+        "#;
+        let err = Config::from_toml(raw).unwrap().validate().unwrap_err();
+        assert!(format!("{err}").contains("socks5"));
+    }
+
+    #[test]
+    fn interpolate_all_applies_to_socks5() {
+        // SAFETY: single-threaded test, no other threads reading this var
+        unsafe { std::env::set_var("TEST_SOCKS_HOST", "10.0.0.5") };
+        let raw = r#"
+            [services.foo]
+            host = "foo.localhost"
+            target = "http://foo.lan"
+            socks5 = "socks5://${TEST_SOCKS_HOST}:1080"
+        "#;
+        let cfg = Config::from_toml(raw).unwrap().interpolate_all().unwrap();
+        let r = cfg.services.get("foo").unwrap();
+        assert_eq!(r.socks5.as_deref(), Some("socks5://10.0.0.5:1080"));
     }
 
     #[test]

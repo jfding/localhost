@@ -95,6 +95,89 @@ pub fn rewrite_location(
     HeaderValue::from_str(&format!("{public_scheme}://{public_host}{suffix}")).ok()
 }
 
+/// Rewrite outbound `Origin` and `Referer` so they match the upstream's
+/// origin. Used when the upstream runs CSRF middleware that compares
+/// Origin/Referer against the request host: without rewriting, the browser's
+/// `Origin: http://order.localhost:8888` clashes with the upstream's
+/// `Host: order.prod.lan:8443` and CSRF rejects.
+///
+/// - `Origin` is replaced wholesale with `<scheme>://<host>[:port]` of the
+///   upstream target.
+/// - `Referer` keeps its path/query/fragment but its scheme+host+port are
+///   replaced with the upstream's.
+/// - Missing headers are left missing.
+pub fn rewrite_origin_referer(headers: &mut HeaderMap, target: &str) {
+    let Ok(target_url) = reqwest::Url::parse(target) else { return };
+    let Some(host) = target_url.host_str() else { return };
+    let mut upstream_origin = format!("{}://{}", target_url.scheme(), host);
+    if let Some(port) = target_url.port() {
+        upstream_origin.push(':');
+        upstream_origin.push_str(&port.to_string());
+    }
+
+    if headers.contains_key(http::header::ORIGIN) {
+        if let Ok(v) = HeaderValue::from_str(&upstream_origin) {
+            headers.insert(http::header::ORIGIN, v);
+        }
+    }
+
+    if let Some(referer) = headers.get(http::header::REFERER).cloned() {
+        if let Ok(referer_str) = referer.to_str() {
+            if let Ok(referer_url) = reqwest::Url::parse(referer_str) {
+                let mut suffix = referer_url.path().to_string();
+                if let Some(q) = referer_url.query() {
+                    suffix.push('?');
+                    suffix.push_str(q);
+                }
+                if let Some(f) = referer_url.fragment() {
+                    suffix.push('#');
+                    suffix.push_str(f);
+                }
+                if let Ok(v) = HeaderValue::from_str(&format!("{upstream_origin}{suffix}")) {
+                    headers.insert(http::header::REFERER, v);
+                }
+            }
+        }
+    }
+}
+
+/// Rewrite a `Set-Cookie` header so the browser actually stores the cookie
+/// against the proxy origin.
+///
+/// - Drop `Domain=...`: upstream values like `Domain=upstream.lan` don't match
+///   the browser-visible host (e.g. `order.localhost`) and would be rejected.
+///   With no `Domain`, the cookie defaults to the host that received the
+///   response — exactly what we want.
+/// - Drop `Secure` when the proxy is plain http: the browser refuses to store
+///   `Secure` cookies received over http.
+///
+/// All other attributes (`Path`, `Expires`, `Max-Age`, `HttpOnly`, `SameSite`)
+/// are preserved verbatim.
+pub fn rewrite_set_cookie(value: &HeaderValue, public_scheme: &str) -> Option<HeaderValue> {
+    let s = value.to_str().ok()?;
+    let mut parts = s.split(';');
+    let head = parts.next()?; // name=value
+    let drop_secure = !public_scheme.eq_ignore_ascii_case("https");
+    let mut out = String::with_capacity(s.len());
+    out.push_str(head);
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let attr_name = trimmed.split('=').next().unwrap_or("").trim();
+        if attr_name.eq_ignore_ascii_case("Domain") {
+            continue;
+        }
+        if drop_secure && attr_name.eq_ignore_ascii_case("Secure") {
+            continue;
+        }
+        out.push_str("; ");
+        out.push_str(trimmed);
+    }
+    HeaderValue::from_str(&out).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +300,103 @@ mod tests {
             "http",
         );
         assert!(out.is_none());
+    }
+
+    #[test]
+    fn origin_rewritten_to_upstream() {
+        let mut h = HeaderMap::new();
+        h.insert("origin", hv("http://order.localhost:8888"));
+        h.insert("referer", hv("http://order.localhost:8888/cart?step=2"));
+        rewrite_origin_referer(&mut h, "https://order.prod.lan:8443");
+        assert_eq!(h.get("origin").unwrap(), "https://order.prod.lan:8443");
+        assert_eq!(
+            h.get("referer").unwrap(),
+            "https://order.prod.lan:8443/cart?step=2"
+        );
+    }
+
+    #[test]
+    fn origin_rewrite_drops_default_port() {
+        // Upstream URL omits port → Origin omits port too.
+        let mut h = HeaderMap::new();
+        h.insert("origin", hv("http://order.localhost:8888"));
+        rewrite_origin_referer(&mut h, "https://order.prod.lan");
+        assert_eq!(h.get("origin").unwrap(), "https://order.prod.lan");
+    }
+
+    #[test]
+    fn origin_rewrite_skips_absent_headers() {
+        let mut h = HeaderMap::new();
+        h.insert("x-other", hv("keep"));
+        rewrite_origin_referer(&mut h, "https://order.prod.lan:8443");
+        assert!(!h.contains_key("origin"));
+        assert!(!h.contains_key("referer"));
+        assert_eq!(h.get("x-other").unwrap(), "keep");
+    }
+
+    #[test]
+    fn origin_rewrite_preserves_referer_fragment() {
+        let mut h = HeaderMap::new();
+        h.insert("referer", hv("http://order.localhost:8888/p?q=1#frag"));
+        rewrite_origin_referer(&mut h, "https://order.prod.lan:8443");
+        assert_eq!(
+            h.get("referer").unwrap(),
+            "https://order.prod.lan:8443/p?q=1#frag"
+        );
+    }
+
+    #[test]
+    fn set_cookie_strips_domain_attr() {
+        let out = rewrite_set_cookie(
+            &hv("sid=abc; Domain=upstream.lan; Path=/; HttpOnly"),
+            "http",
+        )
+        .unwrap();
+        assert_eq!(out.to_str().unwrap(), "sid=abc; Path=/; HttpOnly");
+    }
+
+    #[test]
+    fn set_cookie_drops_secure_on_http() {
+        let out = rewrite_set_cookie(
+            &hv("sid=abc; Path=/; Secure; HttpOnly"),
+            "http",
+        )
+        .unwrap();
+        assert_eq!(out.to_str().unwrap(), "sid=abc; Path=/; HttpOnly");
+    }
+
+    #[test]
+    fn set_cookie_keeps_secure_on_https() {
+        let out = rewrite_set_cookie(
+            &hv("sid=abc; Path=/; Secure"),
+            "https",
+        )
+        .unwrap();
+        assert_eq!(out.to_str().unwrap(), "sid=abc; Path=/; Secure");
+    }
+
+    #[test]
+    fn set_cookie_preserves_other_attrs() {
+        let out = rewrite_set_cookie(
+            &hv("sid=abc; Domain=upstream.lan; Path=/api; Max-Age=3600; SameSite=Lax; HttpOnly"),
+            "http",
+        )
+        .unwrap();
+        assert_eq!(
+            out.to_str().unwrap(),
+            "sid=abc; Path=/api; Max-Age=3600; SameSite=Lax; HttpOnly"
+        );
+    }
+
+    #[test]
+    fn set_cookie_handles_value_with_equals() {
+        // Cookie values may contain '=' (e.g. base64 padding).
+        let out = rewrite_set_cookie(
+            &hv("token=YWJjZA==; Domain=upstream.lan; Path=/"),
+            "http",
+        )
+        .unwrap();
+        assert_eq!(out.to_str().unwrap(), "token=YWJjZA==; Path=/");
     }
 
     #[test]
