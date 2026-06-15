@@ -269,3 +269,70 @@ async fn hot_reload_picks_up_new_rules() {
     }
     assert!(got, "hot reload didn't apply new rule within 2s");
 }
+
+/// Mock backend that replies with a 302 to an absolute upstream URL.
+/// The Location header is exactly what we want the proxy to rewrite.
+async fn spawn_redirect_backend() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let self_addr = addr;
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                            let loc = format!("http://{self_addr}/dashboard?welcome=1");
+                            let resp = Response::builder()
+                                .status(302)
+                                .header("location", loc)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn rewrites_location_header_on_3xx() {
+    let backend = spawn_redirect_backend().await;
+    let port = free_port();
+    let toml = format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:{port}"
+
+            [services.shop]
+            target = "http://{backend}"
+        "#
+    );
+    let (proxy_addr, _dir, _h) = spawn_proxy(&toml).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // reqwest follows redirects by default; disable so we can inspect the 302 itself.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("http://{proxy_addr}/shop/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 302);
+    let loc = resp.headers().get("location").unwrap().to_str().unwrap();
+    // The upstream's Location pointed at `http://<backend>/dashboard?welcome=1`.
+    // The proxy must rewrite it to point at itself, prefixed with /shop.
+    assert!(
+        loc.starts_with(&format!("http://{proxy_addr}/shop/dashboard")),
+        "expected rewritten Location, got: {loc}"
+    );
+    assert!(loc.contains("welcome=1"), "query preserved, got: {loc}");
+}

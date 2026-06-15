@@ -150,6 +150,22 @@ async fn handle_inner(
     let status = upstream_resp.status();
     let mut resp_headers = upstream_resp.headers().clone();
     crate::headers::strip_hop_by_hop(&mut resp_headers);
+
+    // Rewrite Location on 3xx so redirects don't leak the upstream hostname.
+    if status.is_redirection() {
+        if let Some(loc) = resp_headers.get(http::header::LOCATION).cloned() {
+            if let Some(new_loc) = crate::headers::rewrite_location(
+                &loc,
+                &rule.target,
+                rule.strip_prefix,
+                &service_name,
+                &original_host,
+                "http",
+            ) {
+                resp_headers.insert(http::header::LOCATION, new_loc);
+            }
+        }
+    }
     let stream = upstream_resp
         .bytes_stream()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
